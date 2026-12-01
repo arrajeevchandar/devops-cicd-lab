@@ -26,21 +26,67 @@ jobs:
       - name: Test
         run: node test.mjs
 
-      - name: Upload deployment artifact
-        uses: actions/upload-pages-artifact@v4
+      - name: Upload tested website
+        uses: actions/upload-artifact@v4
         with:
-          path: dist
+          name: website
+          path: dist/
+          if-no-files-found: error
 
   deploy:
     needs: build
     runs-on: ubuntu-latest
+    concurrency:
+      group: publish-lab-website
     permissions:
-      pages: write
-      id-token: write
+      contents: write
     environment:
-      name: github-pages
-      url: ${{ steps.publish.outputs.page_url }}
+      name: lab-website
+      url: ${{ steps.publish.outputs.site_url }}
     steps:
-      - name: Deploy to GitHub Pages
+      - name: Download tested website
+        uses: actions/download-artifact@v4
+        with:
+          name: website
+          path: site
+
+      - name: Publish website to deployment branch
         id: publish
-        uses: actions/deploy-pages@v4
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          publish_dir="$RUNNER_TEMP/published-site"
+          git init -q -b deployment "$publish_dir"
+          cd "$publish_dir"
+          git remote add origin "https://github.com/$GITHUB_REPOSITORY.git"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          gh auth setup-git --hostname github.com
+
+          if [[ "$(git ls-remote origin refs/heads/main | cut -f1)" != "$GITHUB_SHA" ]]; then
+            echo "This run no longer matches main. Deploy from the latest revision."
+            exit 1
+          fi
+
+          if [[ -n "$(git ls-remote origin refs/heads/deployment)" ]]; then
+            git fetch --depth=1 origin refs/heads/deployment
+            git reset --hard FETCH_HEAD
+          fi
+
+          cp "$GITHUB_WORKSPACE/site/index.html" .
+          git add -- index.html
+          git commit --allow-empty -m "Deploy $GITHUB_SHA"
+          git push origin HEAD:refs/heads/deployment
+          site_url="https://rawcdn.githack.com/$GITHUB_REPOSITORY/$(git rev-parse HEAD)/index.html"
+          echo "site_url=$site_url" >> "$GITHUB_OUTPUT"
+
+      - name: Verify published HTML
+        env:
+          SITE_URL: ${{ steps.publish.outputs.site_url }}
+        shell: bash
+        run: |
+          curl --fail --silent --show-error --location --retry 4 --retry-all-errors \
+            --max-time 20 --output "$RUNNER_TEMP/served.html" "$SITE_URL"
+          cmp site/index.html "$RUNNER_TEMP/served.html"
+          echo "Deployed: $SITE_URL"
